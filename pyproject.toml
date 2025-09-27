@@ -1,0 +1,14 @@
+[project]
+name = "dungeon-master-helper"
+version = "0.1.0"
+description = "D&D adventure PDF processor with OpenAI embeddings"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pypdf",
+    "openai",
+    "Pillow",
+    "llama-index",
+    "llama-index-embeddings-openai",
+    "pymupdf",
+]
