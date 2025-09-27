@@ -11,4 +11,5 @@ dependencies = [
     "llama-index",
     "llama-index-embeddings-openai",
     "pymupdf",
+    "pymupdf4llm",
 ]

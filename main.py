@@ -12,6 +12,8 @@ from typing import Dict, List, Tuple, Optional, Any
 import openai
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.embeddings.openai import OpenAIEmbedding
+from llama_index.multi_modal_llms.openai import OpenAIMultiModal
+import pymupdf4llm
 
 class DnDAdventureProcessor:
     """
@@ -28,6 +30,13 @@ class DnDAdventureProcessor:
         """
         self.openai_api_key = openai_api_key
         self.embed_model = OpenAIEmbedding(api_key=openai_api_key)
+        
+        # Initialize multi-modal model for image classification
+        self.multi_modal_model = OpenAIMultiModal(
+            model="gpt-4o",
+            api_key=openai_api_key
+        )
+        
         self.text_splitter = SentenceSplitter(
             chunk_size=1000, 
             chunk_overlap=100
@@ -42,7 +51,7 @@ class DnDAdventureProcessor:
     
     def extract_text_from_pdf(self, pdf_path: str) -> str:
         """
-        Extract text from a PDF file.
+        Extract text from a PDF file using PyMuPDF4LLM.
         
         Args:
             pdf_path (str): Path to the PDF file
@@ -50,18 +59,20 @@ class DnDAdventureProcessor:
         Returns:
             str: Extracted text
         """
-        doc = fitz.open(pdf_path)
-        text = ""
+        # Use PyMuPDF4LLM to convert PDF to markdown
+        # This preserves formatting better than plain text extraction
+        markdown_text = pymupdf4llm.to_markdown(
+            doc=pdf_path,
+            write_images=False,  # We'll handle images separately
+            page_chunks=False,   # Return a single string
+            show_progress=True
+        )
         
-        for page_num in range(len(doc)):
-            page = doc[page_num]
-            text += page.get_textpage().extractText()
-            
-        return text
+        return markdown_text
     
     def extract_images_from_pdf(self, pdf_path: str) -> List[Dict[str, Any]]:
         """
-        Extract images from a PDF file using multiple methods for better coverage.
+        Extract images from a PDF file using PyMuPDF4LLM.
         
         Args:
             pdf_path (str): Path to the PDF file
@@ -69,137 +80,108 @@ class DnDAdventureProcessor:
         Returns:
             List[Dict[str, Any]]: List of image dictionaries with page_num, image, and score keys
         """
-        images = []
+        extracted_images = []
         
         # Create temp directory if it doesn't exist
         temp_dir = os.path.join(self.output_dir, "temp")
         if not os.path.exists(temp_dir):
             os.makedirs(temp_dir)
-            
-        # Method 1: Use direct file operations with external command
+        
         try:
-            # Try using pdftoppm from poppler (commonly available on many systems)
-            import shutil
-            import subprocess
+            print("Using PyMuPDF4LLM to extract images...")
             
-            # Check if pdftoppm is installed
-            pdftoppm_available = shutil.which("pdftoppm") is not None
+            # Create a temporary directory for images
+            temp_out_dir = tempfile.mkdtemp(dir=temp_dir)
             
-            if pdftoppm_available:
-                print("Using pdftoppm to extract page images...")
-                
-                # Create a temporary directory for page images
-                import tempfile
-                temp_out_dir = tempfile.mkdtemp(dir=temp_dir)
-                
-                # Use pdftoppm to convert PDF pages to PNG images
-                output_prefix = os.path.join(temp_out_dir, "page")
-                
-                # Run the command with a higher resolution for better quality
-                subprocess.run(
-                    ["pdftoppm", "-png", "-r", "200", pdf_path, output_prefix],
-                    check=True
-                )
-                
-                # Process the generated PNG files
-                png_files = [f for f in os.listdir(temp_out_dir) if f.endswith('.png')]
-                png_files.sort()  # Ensure they're in order
-                
-                print(f"  Generated {len(png_files)} page images")
-                
-                for i, filename in enumerate(png_files):
-                    # Extract page number from filename (page-01.png -> 0)
+            # Extract images using PyMuPDF4LLM
+            # PyMuPDF4LLM will save images to the specified directory
+            markdown_text = pymupdf4llm.to_markdown(
+                doc=pdf_path,
+                write_images=True,       # Save images as files
+                embed_images=False,      # Don't embed in markdown
+                image_path=temp_out_dir, # Save to this folder
+                image_format="png",      # Use PNG format
+                dpi=300,                 # High resolution
+                show_progress=True,      # Show progress
+                page_chunks=True,        # Need page chunks to get page context
+                force_text=False         # Extract as images not text
+            )
+            
+            # Store the page content for later matching
+            page_contents = []
+            if isinstance(markdown_text, list):
+                for page in markdown_text:
+                    if isinstance(page, dict):
+                        try:
+                            page_content = page.get("page_content", "")
+                            page_contents.append(page_content)
+                        except (AttributeError, TypeError):
+                            page_contents.append("")
+                    else:
+                        page_contents.append("")
+            
+            # Now process the saved images
+            image_files = [f for f in os.listdir(temp_out_dir) if f.endswith('.png')]
+            print(f"  Found {len(image_files)} images from PDF")
+            
+            for filename in image_files:
+                try:
+                    # Get page number from filename
+                    # PyMuPDF4LLM image names might be in different formats
+                    page_num = 0
                     try:
-                        # Assuming filenames like page-01.png, page-02.png, etc.
-                        page_num = int(filename.split('-')[1].split('.')[0]) - 1
+                        if filename.startswith("img-"):
+                            parts = filename.split('-')
+                            if len(parts) >= 3 and parts[1].isdigit():
+                                page_num = int(parts[1])  # 0-based
+                        elif filename.startswith(os.path.basename(pdf_path)):
+                            parts = filename.split('-')
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                page_num = int(parts[1]) - 1
                     except (IndexError, ValueError):
-                        # Fallback to the index in the sorted list
-                        page_num = i
+                        # Default to page 0 if can't determine
+                        page_num = 0
+                    
+                    # Keep page number within bounds
+                    page_num = max(0, min(page_num, len(page_contents) - 1))
                     
                     filepath = os.path.join(temp_out_dir, filename)
                     img = Image.open(filepath)
                     width, height = img.size
                     
-                    print(f"  Processed page {page_num+1} as image: {width}x{height}")
+                    # Skip very small images that are likely icons or decorations
+                    if width < 100 or height < 100:
+                        continue
+                        
+                    print(f"  Processing image from page {page_num+1}: {width}x{height}")
                     
-                    # Add this image to our collection
-                    images.append({
+                    # Get surrounding text context (if available)
+                    context_text = ""
+                    if 0 <= page_num < len(page_contents):
+                        context_text = page_contents[page_num]
+                    
+                    # Calculate a "map score" based on size (maps are typically larger)
+                    size_score = width * height
+                    
+                    extracted_images.append({
                         "page_num": page_num,
+                        "image_path": filepath,
                         "image": img,
-                        "score": width * height,  # Full-page images have high score
-                        "type": "page"
+                        "score": size_score,
+                        "type": "pymupdf4llm",
+                        "context_text": context_text
                     })
-            else:
-                print("pdftoppm not found, trying alternative methods")
+                except Exception as e:
+                    print(f"  Error processing image {filename}: {e}")
         except Exception as e:
-            print(f"Error with pdftoppm extraction: {e}")
+            print(f"Error extracting images: {e}")
         
-        # Method 2: If pdftoppm failed or isn't available, try PyMuPDF for embedded images
-        if not images:
-            try:
-                print("Trying PyMuPDF embedded image extraction...")
-                doc = fitz.open(pdf_path)
-                
-                for page_num in range(len(doc)):
-                    page = doc[page_num]
-                    
-                    # Extract embedded images
-                    try:
-                        image_list = page.get_images(full=True)
-                        
-                        for img_index, img in enumerate(image_list):
-                            try:
-                                xref = img[0]
-                                base_image = doc.extract_image(xref)
-                                
-                                if base_image:
-                                    image_bytes = base_image["image"]
-                                    
-                                    # Skip very small images (likely icons or decorations)
-                                    if len(image_bytes) < 5000:  # Skip images smaller than ~5KB
-                                        continue
-                                    
-                                    # Convert bytes to PIL Image
-                                    image = Image.open(BytesIO(image_bytes))
-                                    
-                                    # Calculate a "map score" based on size (maps are typically larger)
-                                    width, height = image.size
-                                    size_score = width * height
-                                    
-                                    # Skip very small images by pixel dimensions
-                                    if width < 100 or height < 100:
-                                        continue
-                                    
-                                    print(f"  Found image on page {page_num+1}: {width}x{height} pixels")
-                                    
-                                    images.append({
-                                        "page_num": page_num,
-                                        "image": image,
-                                        "score": size_score,
-                                        "type": "embedded"
-                                    })
-                            except Exception as e:
-                                print(f"  Error extracting image {img_index} from page {page_num+1}: {e}")
-                    except Exception as e:
-                        print(f"  Error getting images from page {page_num+1}: {e}")
-                        
-            except Exception as e:
-                print(f"Error with PyMuPDF extraction: {e}")
+        # Use the multi-modal model to classify images as RPG maps
+        print(f"Found {len(extracted_images)} total images. Classifying them as RPG maps...")
+        rpg_maps = self.classify_rpg_maps(extracted_images)
         
-                
-        print(f"Found {len(images)} potential map images")
-        
-        # Clean up temporary files
-        try:
-            import shutil
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        except Exception as e:
-            print(f"Error cleaning up temp files: {e}")
-                
-        return images
-        
-        print(f"Found {len(images)} potential map images")
-        return images
+        print(f"Identified {len(rpg_maps)} images as RPG maps")
+        return rpg_maps
     
     def identify_encounters(self, text: str) -> List[Dict[str, Any]]:
         """
@@ -290,46 +272,31 @@ class DnDAdventureProcessor:
                             "full_chunk": chunk,
                         })
         
-        # If we didn't find any encounters with patterns, try a section-based approach
-        if not encounters:
-            print("Using section-based encounter detection...")
-            
-            # Look for numbered sections that might be encounters
-            section_pattern = r"(\d+\.\s+)(.*?)(?=\n\d+\.\s+|\Z)"
-            section_matches = re.finditer(section_pattern, text, re.DOTALL)
-            
-            for match in section_matches:
-                section_title = match.group(2).strip().split('\n')[0]
-                section_content = match.group(0)[match.group(1).__len__():]
-                
-                # If this section has a reasonable amount of content, treat it as an encounter
-                if len(section_content) > 100:
-                    encounters.append({
-                        "name": section_title,
-                        "description": section_content,
-                        "chunk_index": 0,  # We don't have chunk info in this method
-                        "full_chunk": section_content[:500],  # Use part of the content as the full chunk
-                    })
+        # No fallback approach
         
         print(f"Identified {len(encounters)} potential encounters")
         return encounters
     
     def match_maps_to_encounters(self, encounters: List[Dict[str, Any]], 
-                                images: List[Dict[str, Any]], 
-                                text: str) -> List[Dict[str, Any]]:
+                                maps: List[Dict[str, Any]], 
+                                markdown_text: str) -> List[Dict[str, Any]]:
         """
-        Attempt to match maps to encounters based on proximity and content analysis.
+        Match RPG maps to encounters using semantic analysis of context.
         
         Args:
             encounters (List[Dict[str, Any]]): List of identified encounters
-            images (List[Dict[str, Any]]): List of extracted images
-            text (str): Full text of the PDF
+            maps (List[Dict[str, Any]]): List of classified RPG maps
+            markdown_text (str): Markdown text of the PDF
             
         Returns:
             List[Dict[str, Any]]: Encounters with matched map information
         """
-        # Split the text into pages to estimate page numbers for encounters
-        pages = text.split("\f")  # Form feed character typically separates pages
+        if not maps:
+            print("No RPG maps found to match to encounters")
+            return encounters
+            
+        # First, estimate the page number for each encounter
+        pages = markdown_text.split("\f")  # Form feed character typically separates pages
         
         for encounter in encounters:
             # Try to find which page this encounter is on
@@ -342,53 +309,199 @@ class DnDAdventureProcessor:
             # If we couldn't find it, make a guess based on position in text
             if "estimated_page" not in encounter:
                 encounter["estimated_page"] = int(encounter["chunk_index"] / len(encounters) * len(pages))
+        
+        # For each map, try to find the most relevant encounter
+        for map_data in maps:
+            best_match = None
+            best_score = 0
+            map_context = map_data.get("context_text", "")
+            map_description = map_data.get("map_description", "")
             
-            # Find images near this encounter's page
-            nearby_images = []
-            for img_data in images:
-                # Consider images within a few pages of the encounter
-                page_num = img_data["page_num"]
-                if abs(page_num - encounter["estimated_page"]) <= 3:
-                    nearby_images.append(img_data)
+            for encounter in encounters:
+                encounter_text = encounter["description"]
+                encounter_name = encounter["name"]
+                page_proximity = 1.0 / (1 + abs(map_data["page_num"] - encounter.get("estimated_page", 0)))
+                
+                # Calculate match score based on:
+                # 1. Content similarity (if map name/description appears in encounter text)
+                # 2. Page proximity
+                # 3. Context similarity
+                content_score = 0
+                
+                # Check if encounter name appears in map description
+                if map_description and encounter_name.lower() in map_description.lower():
+                    content_score += 5
+                
+                # Check if map description appears in encounter text
+                if map_description and map_description.lower() in encounter_text.lower():
+                    content_score += 5
+                    
+                # Check for common keywords between map context and encounter
+                map_keywords = set(re.findall(r'\b\w{3,}\b', map_context.lower()))
+                encounter_keywords = set(re.findall(r'\b\w{3,}\b', encounter_text.lower()))
+                common_keywords = map_keywords.intersection(encounter_keywords)
+                
+                # Calculate keyword overlap score
+                keyword_score = len(common_keywords) * 2
+                
+                # Proximity is worth less if we have good content matches
+                total_score = content_score + keyword_score + (page_proximity * 10)
+                
+                if total_score > best_score:
+                    best_score = total_score
+                    best_match = encounter
             
-            # If we found nearby images, attach the best one to the encounter
-            if nearby_images:
-                # First prioritize by proximity to the encounter page
-                nearby_images.sort(key=lambda x: abs(x["page_num"] - encounter["estimated_page"]))
+            # If we found a good match, associate the map with the encounter
+            if best_match and best_score > 5:  # Threshold for a decent match
+                # Use the existing map filename that was saved during classification
+                map_filename = map_data.get("map_filename")
                 
-                # Take the top 3 closest images
-                closest_images = nearby_images[:3]
-                
-                # Then sort these by score (higher is better)
-                closest_images.sort(key=lambda x: x["score"], reverse=True)
-                
-                # Take the highest scoring image among the closest ones
-                best_image = closest_images[0]
-                
-                # Create a clean filename based on encounter name
-                clean_name = re.sub(r'[^\w\s-]', '', encounter['name'].lower())
-                clean_name = re.sub(r'[-\s]+', '_', clean_name)
-                
-                # Save the image to a file
-                map_filename = f"map_{clean_name}.png"
-                map_path = os.path.join(self.output_dir, "maps", map_filename)
-                best_image["image"].save(map_path)
-                
-                print(f"Saved map for encounter '{encounter['name']}' from page {best_image['page_num']+1}")
+                print(f"Matched map {map_filename} to encounter '{best_match['name']}' from page {map_data['page_num']+1}")
                 
                 # Add map info to the encounter
-                encounter["map_filename"] = map_filename
-                encounter["map_page"] = best_image["page_num"]
-                encounter["map_type"] = best_image["type"]
+                best_match["map_filename"] = map_filename
+                best_match["map_page"] = map_data["page_num"]
+                best_match["map_type"] = map_data.get("map_type", "unknown")
+                best_match["map_description"] = map_data.get("map_description", "")
             else:
-                print(f"No suitable map found for encounter '{encounter['name']}'")
-            
-            # Clean up the encounter object by removing temporary fields
+                print(f"No suitable encounter found for map on page {map_data['page_num']+1}")
+        
+        # Clean up encounter objects
+        for encounter in encounters:
             encounter.pop("chunk_index", None)
             encounter.pop("full_chunk", None)
             encounter.pop("estimated_page", None)
         
         return encounters
+    
+    def classify_rpg_maps(self, images: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        Use the multi-modal model to classify images as RPG maps.
+        
+        Args:
+            images (List[Dict[str, Any]]): List of extracted images
+            
+        Returns:
+            List[Dict[str, Any]]: List of images classified as RPG maps
+        """
+        rpg_maps = []
+        
+        for img_data in images:
+            try:
+                # Load the image
+                image = img_data["image"]
+                context_text = img_data.get("context_text", "")
+                
+                # Short snippet of context for the image
+                context_snippet = context_text[:500] + "..." if len(context_text) > 500 else context_text
+                
+                print(f"  Classifying image from page {img_data['page_num']+1}...")
+                
+                # Create a prompt for the multi-modal model
+                prompt = """
+                You are a D&D adventure analyzer specialized in identifying maps for tabletop RPGs.
+                Analyze this image and determine if it's a map for a D&D or RPG adventure.
+                A map typically shows a layout of rooms, terrain, locations, or battlefields.
+                
+                Provide your analysis in JSON format with the following fields:
+                - is_map: true/false (whether this is a RPG map)
+                - confidence: 0-100 (your confidence level)
+                - map_type: (e.g. 'dungeon', 'wilderness', 'building', 'city', 'other', 'not_a_map')
+                - map_description: (brief description of what the map shows, if it is a map)
+                """
+                
+                # If we have context text, include it
+                if context_text:
+                    prompt += f"\n\nHere's some surrounding text that might be related to this image:\n{context_snippet}"
+                
+                # Query the multi-modal model
+                from pathlib import Path
+                
+                # Use the correct approach for OpenAIMultiModal
+                from llama_index.core.schema import ImageNode
+                from llama_index.core.base.llms.types import ImageBlock
+                
+                # Create an ImageNode from the image path
+                image_path = img_data["image_path"]
+                image_node = ImageNode(
+                    image_path=image_path,
+                    metadata={"page_num": img_data["page_num"]}
+                )
+                
+                # Query the model with the image node
+                response = self.multi_modal_model.complete(
+                    prompt=prompt,
+                    image_documents=[image_node]
+                )
+                
+                # Extract the JSON response
+                try:
+                    response_text = response.text
+                    
+                    # Try to extract JSON from the response
+                    import json
+                    # Find JSON content between code blocks or in the entire response
+                    json_match = re.search(r'```(?:json)?\s*(.*?)```', response_text, re.DOTALL)
+                    if json_match:
+                        json_str = json_match.group(1)
+                    else:
+                        # Try to find JSON-like content
+                        json_str = response_text
+                        
+                    # Clean up the string to make it valid JSON
+                    json_str = json_str.strip()
+                    if not (json_str.startswith('{') and json_str.endswith('}')):
+                        # Try to find JSON object
+                        json_match = re.search(r'(\{.*\})', json_str, re.DOTALL)
+                        if json_match:
+                            json_str = json_match.group(1)
+                    
+                    analysis = json.loads(json_str)
+                    
+                    # Check if it's classified as a map with reasonable confidence
+                    is_map = analysis.get('is_map', False)
+                    confidence = analysis.get('confidence', 0)
+                    
+                    if is_map and confidence >= 70:  # Only include high confidence maps
+                        print(f"  ✓ Identified as a {analysis.get('map_type', 'map')} with {confidence}% confidence")
+                        
+                        # Add additional map information
+                        img_data["is_map"] = True
+                        img_data["map_type"] = analysis.get('map_type', 'unknown')
+                        img_data["map_description"] = analysis.get('map_description', '')
+                        img_data["map_confidence"] = confidence
+                        
+                        # Create a unique map filename based on page number and map type
+                        map_type = analysis.get('map_type', 'map').lower()
+                        map_filename = f"map_page{img_data['page_num']+1}_{map_type}.png"
+                        map_path = os.path.join(self.output_dir, "maps", map_filename)
+                        
+                        # Save the map image directly to maps folder
+                        img_data["image"].save(map_path)
+                        
+                        # Update image path to point to the saved map
+                        img_data["map_filename"] = map_filename
+                        img_data["map_path"] = map_path
+                        
+                        # Store the context for matching to encounters
+                        if context_text:
+                            img_data["context_text"] = context_text
+                        
+                        print(f"  Saved map to {map_filename}")
+                        
+                        # Add to our collection of RPG maps
+                        rpg_maps.append(img_data)
+                    else:
+                        print(f"  ✗ Not identified as a map (confidence: {confidence}%)")
+                        
+                except Exception as e:
+                    print(f"  Error parsing model response: {e}")
+                    print(f"  Raw response: {response.text[:200]}...")
+            
+            except Exception as e:
+                print(f"  Error classifying image: {e}")
+        
+        return rpg_maps
     
     def generate_embeddings(self, encounters: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
@@ -421,21 +534,46 @@ class DnDAdventureProcessor:
         Returns:
             Dict[str, Any]: Processed adventure data
         """
-        # Extract text and images from PDF
-        text = self.extract_text_from_pdf(pdf_path)
-        images = self.extract_images_from_pdf(pdf_path)
+        # Extract text as markdown from PDF
+        markdown_text = self.extract_text_from_pdf(pdf_path)
+        
+        # Extract and classify RPG maps from PDF
+        rpg_maps = self.extract_images_from_pdf(pdf_path)
         
         # Identify encounters in the text
-        encounters = self.identify_encounters(text)
+        encounters = self.identify_encounters(markdown_text)
         
-        # Match maps to encounters
-        encounters = self.match_maps_to_encounters(encounters, images, text)
+        # Match maps to encounters using semantic analysis
+        encounters = self.match_maps_to_encounters(encounters, rpg_maps, markdown_text)
         
         # Generate embeddings for encounters
         encounters = self.generate_embeddings(encounters)
         
+        # Clean up temp directory
+        temp_dir = os.path.join(self.output_dir, "temp")
+        if os.path.exists(temp_dir):
+            try:
+                shutil.rmtree(temp_dir)
+                print(f"Cleaned up temporary directory: {temp_dir}")
+            except Exception as e:
+                print(f"Error removing temp directory: {e}")
+        
         # Prepare output data
         adventure_name = os.path.splitext(os.path.basename(pdf_path))[0]
+        
+        # Collect all maps for reference
+        all_maps = []
+        for e in encounters:
+            if e.get("map_filename"):
+                map_info = {
+                    "filename": e["map_filename"],
+                    "type": e.get("map_type", "unknown"),
+                    "description": e.get("map_description", ""),
+                    "encounter_name": e["name"],
+                    "page": e.get("map_page")
+                }
+                all_maps.append(map_info)
+        
         output_data = {
             "adventure_name": adventure_name,
             "encounters": [
@@ -443,10 +581,13 @@ class DnDAdventureProcessor:
                     "name": e["name"],
                     "description": e["description"],
                     "map_filename": e.get("map_filename"),
+                    "map_type": e.get("map_type"),
+                    "map_description": e.get("map_description"),
                     "embedding": e.get("embedding")
                 }
                 for e in encounters
-            ]
+            ],
+            "maps": all_maps
         }
         
         # Save to JSON file
@@ -459,10 +600,13 @@ class DnDAdventureProcessor:
                 {
                     "name": e["name"],
                     "description": e["description"],
-                    "map_filename": e.get("map_filename")
+                    "map_filename": e.get("map_filename"),
+                    "map_type": e.get("map_type"),
+                    "map_description": e.get("map_description")
                 }
                 for e in encounters
-            ]
+            ],
+            "maps": all_maps
         }
         
         with open(output_path.replace(".json", "_readable.json"), "w") as f:

@@ -15,7 +15,7 @@ This tool helps Dungeon Masters process D&D adventure PDFs by:
 
 Install dependencies using UV:
 ```bash
-uv pip install pypdf openai Pillow llama-index llama-index-embeddings-openai pymupdf
+uv pip install pypdf openai Pillow llama-index llama-index-embeddings-openai pymupdf pymupdf4llm
 ```
 
 Or install using the project dependencies:
